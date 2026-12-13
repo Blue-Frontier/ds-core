@@ -335,7 +335,6 @@ class CloudflareRoute {
           path: '/cdn-cgi/trace',
           method: 'GET',
           timeout: AUTO_PROBE_TIMEOUT,
-          rejectUnauthorized: false,
         }, (res) => {
           let body = ''
           res.on('data', (chunk) => {
