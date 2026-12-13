@@ -32,6 +32,17 @@ function getDnsName (hostname) {
   return `*${hostname.substring(hostname.indexOf('.'))}`
 }
 
+// 证书 SAN 里必须包含完整 hostname：通配符 `*.base` 只匹配一级子域，
+// 多级子域（如 results-receiver.actions.githubusercontent.com）不会被覆盖。
+function getMappingHostNames (hostname) {
+  const dnsName = getDnsName(hostname)
+  const names = [hostname, dnsName]
+  if (dnsName.startsWith('*.')) {
+    names.push(dnsName.replace('*.', ''))
+  }
+  return [...new Set(names.filter(Boolean))]
+}
+
 const DEFAULT_MAX_LENGTH = 256
 
 module.exports = class FakeServersCenter {
@@ -93,10 +104,7 @@ module.exports = class FakeServersCenter {
 
     log.info(`getServerPromise, hostname: ${hostname}:${port}, ssl: ${ssl}, protocol: ${ssl ? 'https' : 'http'}`)
 
-    const mappingHostNames = [dnsName]
-    if (dnsName.startsWith('*.')) {
-      mappingHostNames.push(dnsName.replace('*.', ''))
-    }
+    const mappingHostNames = getMappingHostNames(hostname)
 
     const serverPromiseObj = {
       cacheKey,
@@ -124,9 +132,27 @@ module.exports = class FakeServersCenter {
             allowHTTP1: true, // 兼容不支持 HTTP/2 的客户端，支持 h2 的浏览器通过 ALPN 自动协商
             key: keyPem,
             cert: certPem,
-            SNICallback: (hostname, done) => {
-              log.info(`fakeServer SNICallback: ${hostname}:${port}`)
-              done(null, secureContext)
+            SNICallback: (sni, done) => {
+              log.info(`fakeServer SNICallback: ${sni}:${port}`)
+              if (!sni || sni === hostname) {
+                done(null, secureContext)
+                return
+              }
+              // TLS SNI 可能和 CONNECT host 不同（HTTP/2 合并连接、重定向等）。
+              // 预创建的证书只覆盖 CONNECT host，这里按 SNI 再签一张。
+              const sniDnsName = getDnsName(sni)
+              this.certAndKeyContainer
+                .getCertPromise(sni, port, sniDnsName, getMappingHostNames(sni))
+                .then((certObj) => {
+                  done(null, tls.createSecureContext({
+                    key: pki.privateKeyToPem(certObj.key),
+                    cert: pki.certificateToPem(certObj.cert),
+                  }))
+                })
+                .catch((e) => {
+                  log.error(`fakeServer SNICallback 签发证书失败: ${sni}:${port}`, e)
+                  done(e)
+                })
             },
           })
         } else {
