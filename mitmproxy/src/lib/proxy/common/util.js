@@ -4,6 +4,7 @@ const log = require('../../../utils/util.log.server')
 const matchUtil = require('../../../utils/util.match')
 const Agent = require('./ProxyHttpAgent')
 const HttpsAgent = require('./ProxyHttpsAgent')
+const { TransportRaceHttpsAgent, normalizeTransportRace, transportRaceCacheKey } = require('./transportRace')
 
 // 匹配形如 `[::1]` 或 `[::1]:443` 的 IPv6 地址（带或不带端口）
 const IPv6_HOST_RE = /^(\[[^\]]+\])(?::(\d+))?$/
@@ -57,16 +58,18 @@ function getTimeoutConfig (hostname, serverSetting) {
   }
 }
 
-function createHttpsAgent (timeoutConfig, verifySsl) {
+function createHttpsAgent (timeoutConfig, verifySsl, transportRaceConfig) {
   verifySsl = !!verifySsl
   const allowTls12 = timeoutConfig.allowTls12 === true
   // 按域名指定 TLS 版本时，强制只使用该版本；否则跟随全局 allowTls12 开关
   const minVersion = timeoutConfig.tlsVersion || (allowTls12 ? 'TLSv1.2' : 'TLSv1.3')
   const maxVersion = timeoutConfig.tlsVersion || 'TLSv1.3'
-  const key = `${timeoutConfig.timeout}-${timeoutConfig.keepAliveTimeout}-${minVersion}-${maxVersion}-${verifySsl ? 'verify' : 'noverify'}`
+  const race = normalizeTransportRace(transportRaceConfig)
+  const raceKey = transportRaceCacheKey(race)
+  const key = `${timeoutConfig.timeout}-${timeoutConfig.keepAliveTimeout}-${minVersion}-${maxVersion}-${verifySsl ? 'verify' : 'noverify'}${raceKey ? `-${raceKey}` : ''}`
   if (!httpsAgentCache[key]) {
     // 默认证书校验交给 Node；不要显式传 checkServerIdentity: undefined，Node 会报 ERR_INVALID_ARG_TYPE
-    const agent = new HttpsAgent({
+    const agentOptions = {
       keepAlive: true,
       timeout: timeoutConfig.timeout,
       keepAliveTimeout: timeoutConfig.keepAliveTimeout,
@@ -74,16 +77,19 @@ function createHttpsAgent (timeoutConfig, verifySsl) {
       rejectUnauthorized: verifySsl,
       minVersion,
       maxVersion,
-    })
+    }
+    // 默认关闭竞速：仍然构造原来的 HttpsAgent，确保与历史行为完全一致
+    const createAgentInstance = (options) => {
+      if (race.enabled) {
+        return new TransportRaceHttpsAgent(options, race)
+      }
+      return new HttpsAgent(options)
+    }
+    const agent = createAgentInstance(agentOptions)
 
-    agent.unVerifySslAgent = new HttpsAgent({
-      keepAlive: true,
-      timeout: timeoutConfig.timeout,
-      keepAliveTimeout: timeoutConfig.keepAliveTimeout,
-      freeSocketTimeout: timeoutConfig.freeSocketTimeout,
+    agent.unVerifySslAgent = createAgentInstance({
+      ...agentOptions,
       rejectUnauthorized: false,
-      minVersion,
-      maxVersion,
     })
 
     // 反向引用：请求目标被改写到别处时（overwall），需要把校验策略恢复成默认
@@ -109,11 +115,13 @@ function createHttpAgent (timeoutConfig) {
   return httpAgentCache[key]
 }
 
-function createAgent (protocol, timeoutConfig, verifySsl) {
+function createAgent (protocol, timeoutConfig, verifySsl, transportRaceConfig) {
   return protocol === 'https:'
-    ? createHttpsAgent(timeoutConfig, verifySsl)
+    ? createHttpsAgent(timeoutConfig, verifySsl, transportRaceConfig)
     : createHttpAgent(timeoutConfig)
 }
+
+util.createHttpsAgent = createHttpsAgent
 
 util.parseHostnameAndPort = (host, defaultPort) => {
   let arr = host.match(IPv6_HOST_RE) // 尝试解析IPv6
@@ -184,7 +192,7 @@ util.getOptionsFromRequest = (req, ssl, externalProxy = null, serverSetting, com
     const wantsClose = connectionHeader.split(',').map(t => t.trim()).includes('close')
     if (!wantsClose) {
       // log.info(`get timeoutConfig '${hostname}':`, timeoutConfig)
-      agent = createAgent(protocol, timeoutConfig, serverSetting.verifySsl)
+      agent = createAgent(protocol, timeoutConfig, serverSetting.verifySsl, serverSetting.transportRace)
       headers.connection = 'keep-alive'
     } else {
       // Connection: close 时不走 Agent，需把 TLS 版本映射写到直连请求 options
