@@ -155,7 +155,11 @@ const defaultConfig = {
     // Cloudflare 路由重定向：命中 Cloudflare IP 段时改写为优选地址
     cloudflareRoute: {
       enabled: false,
-      preferredEndpoint: '', // 优选地址，可填写 IP 或 CNAME 域名
+      preferredEndpoint: '', // 优选地址，可填写 IP、CNAME 域名，或 auto（自动探测 CF IP 的 colo 并选延迟最低的）
+      mode: 'blacklist', // blacklist：名单内域名不重定向；whitelist：仅名单内域名重定向
+      domains: {},
+      autoColos: [], // auto 模式下优先选择的 Cloudflare colo 代码，例如 ['HKG']；留空表示不限 colo
+      autoRefreshHours: 1, // auto 模式下重新探测优选 IP 的间隔（小时）
     },
     intercept: {
       enabled: true,

@@ -8,6 +8,43 @@ const CLOUDFLARE_IPS_URL = 'https://api.cloudflare.com/client/v4/ips'
 const REFRESH_IP_RANGES_INTERVAL = 60 * 60 * 1000 // 1 小时
 const REFRESH_PREFERRED_IP_INTERVAL = 5 * 60 * 1000 // 5 分钟
 
+// auto 模式探测用的 CF anycast IP 样本；覆盖常用 CF 段。
+const AUTO_PROBE_IPS = [
+  '104.16.0.1',
+  '104.16.1.1',
+  '104.16.2.1',
+  '104.16.3.1',
+  '104.17.0.1',
+  '104.18.0.1',
+  '104.19.0.1',
+  '104.20.0.1',
+  '104.21.0.1',
+  '104.22.0.1',
+  '104.23.0.1',
+  '104.24.0.1',
+  '104.25.0.1',
+  '104.26.0.1',
+  '104.27.0.1',
+  '172.64.0.1',
+  '172.65.0.1',
+  '172.66.0.1',
+  '172.67.0.1',
+  '162.159.0.1',
+  '162.159.1.1',
+  '188.114.96.1',
+  '190.93.240.1',
+  '197.234.240.1',
+  '198.41.128.1',
+  '103.21.244.1',
+  '103.22.200.1',
+  '103.31.4.1',
+  '131.0.72.1',
+  '141.101.64.1',
+  '108.162.192.1',
+]
+const AUTO_PROBE_TIMEOUT = 2500
+const AUTO_PROBE_CONCURRENCY = 8
+
 class CloudflareRoute {
   constructor () {
     this.enabled = false
@@ -17,6 +54,9 @@ class CloudflareRoute {
     this.cfBlockList = new net.BlockList()
     this.preferredIpv4 = null
     this.preferredIpv6 = null
+    this.autoColos = []
+    this.autoRefreshHours = 1
+    this.autoPreferred = null
     this.rangesTimer = null
     this.preferredTimer = null
     this.rangesReady = false
@@ -84,6 +124,8 @@ class CloudflareRoute {
     this.preferredEndpoint = conf.preferredEndpoint || ''
     this.mode = conf.mode === 'whitelist' ? 'whitelist' : 'blacklist'
     this.domains = matchUtil.domainMapRegexply(conf.domains || {})
+    this.autoColos = Array.isArray(conf.autoColos) ? conf.autoColos.map(item => String(item).trim()).filter(Boolean) : []
+    this.autoRefreshHours = Number(conf.autoRefreshHours) > 0 ? Number(conf.autoRefreshHours) : 1
     this.preferredReady = false
     this.readyNotified = false
 
@@ -91,8 +133,11 @@ class CloudflareRoute {
     if (this.enabled) {
       this.refreshIpRanges()
       this.refreshPreferredIp()
+      const preferredRefreshMs = this.preferredEndpoint === 'auto'
+        ? this.autoRefreshHours * 60 * 60 * 1000
+        : REFRESH_PREFERRED_IP_INTERVAL
       this.rangesTimer = setInterval(() => this.refreshIpRanges(), REFRESH_IP_RANGES_INTERVAL)
-      this.preferredTimer = setInterval(() => this.refreshPreferredIp(), REFRESH_PREFERRED_IP_INTERVAL)
+      this.preferredTimer = setInterval(() => this.refreshPreferredIp(), preferredRefreshMs)
       if (this.rangesTimer.unref) {
         this.rangesTimer.unref()
       }
@@ -179,6 +224,10 @@ class CloudflareRoute {
       return Promise.resolve([])
     }
 
+    if (endpoint === 'auto') {
+      return this.refreshAutoPreferredIp()
+    }
+
     if (net.isIP(endpoint)) {
       this.setPreferredIp(endpoint)
       this.preferredReady = true
@@ -212,6 +261,103 @@ class CloudflareRoute {
     } else {
       this.preferredIpv6 = ip
     }
+  }
+
+  async refreshAutoPreferredIp () {
+    this.autoPreferred = null
+    const results = await this.probeAutoCandidates([...new Set(AUTO_PROBE_IPS)])
+    const ok = results.filter(item => item.ok && item.colo)
+    let pool = ok
+    if (this.autoColos.length > 0) {
+      const filtered = ok.filter(item => this.autoColos.includes(item.colo))
+      if (filtered.length > 0) {
+        pool = filtered
+      } else {
+        log.warn(`[cloudflare-route] auto 没有探测到指定 colo(${this.autoColos.join(',')}) 的 CF IP，回退到全部候选`)
+      }
+    }
+    if (pool.length === 0) {
+      this.preferredIpv4 = null
+      this.preferredIpv6 = null
+      this.preferredReady = true
+      this._notifyReadyIfNeeded()
+      log.warn('[cloudflare-route] auto 优选失败：没有可用的 CF IP')
+      return []
+    }
+    pool.sort((a, b) => a.latency - b.latency)
+    const best = pool[0]
+    this.autoPreferred = best
+    this.setPreferredIp(best.ip)
+    this.preferredReady = true
+    this._notifyReadyIfNeeded()
+    log.info(`[cloudflare-route] auto 优选: ${best.ip}, colo: ${best.colo}, latency: ${best.latency}ms`)
+    return [best.ip]
+  }
+
+  async probeAutoCandidates (ips) {
+    const queue = [...ips]
+    const results = []
+    const workerCount = Math.min(AUTO_PROBE_CONCURRENCY, queue.length)
+    const workers = []
+    for (let i = 0; i < workerCount; i++) {
+      workers.push((async () => {
+        while (queue.length > 0) {
+          const ip = queue.shift()
+          results.push(await this.probeCloudflareIp(ip))
+        }
+      })())
+    }
+    await Promise.all(workers)
+    return results
+  }
+
+  probeCloudflareIp (ip) {
+    return new Promise((resolve) => {
+      const started = Date.now()
+      let settled = false
+      const done = (result) => {
+        if (settled) {
+          return
+        }
+        settled = true
+        resolve(result)
+      }
+      let req
+      try {
+        req = https.request({
+          host: ip,
+          port: 443,
+          servername: 'cloudflare.com',
+          headers: {
+            Host: 'cloudflare.com',
+            'User-Agent': 'dev-sidecar-cloudflare-route',
+          },
+          path: '/cdn-cgi/trace',
+          method: 'GET',
+          timeout: AUTO_PROBE_TIMEOUT,
+        }, (res) => {
+          let body = ''
+          res.on('data', (chunk) => {
+            body += chunk
+          })
+          res.on('end', () => {
+            const match = /^colo=(\S+)/m.exec(body)
+            const ray = res.headers && res.headers['cf-ray']
+            const colo = match ? match[1] : (ray ? String(ray).split('-').pop() : '')
+            done({ ip, ok: res.statusCode === 200 && !!colo, colo, latency: Date.now() - started })
+          })
+          res.on('error', () => done({ ip, ok: false }))
+        })
+        req.on('timeout', () => {
+          req.destroy()
+          done({ ip, ok: false, latency: AUTO_PROBE_TIMEOUT })
+        })
+        req.on('error', () => done({ ip, ok: false }))
+        req.end()
+      } catch {
+        done({ ip, ok: false })
+      }
+    })
   }
 
   resolveEndpoint (hostname) {
