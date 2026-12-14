@@ -1,5 +1,6 @@
 const crypto = require('node:crypto')
 const tls = require('node:tls')
+const { getTrustedCAs } = require('../trusted-ca')
 const { EventEmitter } = require('node:events')
 const log = require('../../../../utils/util.log.server')
 const hpke = require('./hpke')
@@ -89,7 +90,8 @@ const AEAD_TAG_LENGTH = 16
 let rootCertificatesCache = null
 function getRootCertificates () {
   if (rootCertificatesCache == null) {
-    rootCertificatesCache = tls.rootCertificates.map(pem => new crypto.X509Certificate(pem))
+    // 与普通 HTTPS Agent 使用同一份 CA（内置根 + 系统库），避免 ECH 路径单独缺证书
+    rootCertificatesCache = getTrustedCAs().map(pem => new crypto.X509Certificate(pem))
   }
   return rootCertificatesCache
 }

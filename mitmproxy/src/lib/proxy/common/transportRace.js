@@ -3,6 +3,7 @@ const net = require('node:net')
 const log = require('../../../utils/util.log.server')
 const { INIT_SOCKET } = require('agentkeepalive/lib/constants')
 const ProxyHttpsAgent = require('./ProxyHttpsAgent')
+const { ensureTrustedCAs } = require('./trusted-ca')
 
 /**
  * 传输策略竞速（Node 桌面内核版）
@@ -188,12 +189,13 @@ class TransportRaceHttpsAgent extends ProxyHttpsAgent {
 
   _tlsOptionsFor (options, candidate) {
     // 与 https.Agent 的正常合并一致：agent.options 里的 TLS 版本/证书校验策略优先；
-    // 每个候选只替换 servername，其余 verifyHost/checkServerIdentity/rejectUnauthorized 语义原样保留
-    return {
+    // 每个候选只替换 servername，其余 verifyHost/checkServerIdentity/rejectUnauthorized 语义原样保留。
+    // 信任锚与普通 Agent 一致：显式 ca 优先，缺省补系统库（trusted-ca.js）。
+    return ensureTrustedCAs({
       ...this.options,
       ...options,
       servername: candidate.servername,
-    }
+    })
   }
 
   /**
