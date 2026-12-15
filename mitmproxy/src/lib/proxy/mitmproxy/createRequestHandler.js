@@ -521,11 +521,6 @@ module.exports = function createRequestHandler (createIntercepts, middlewares, e
             }
             e.retryable = true
             reject(e)
-
-            // 自动兼容程序：2
-            if (e.code === 'DEPTH_ZERO_SELF_SIGNED_CERT') {
-              compatible.setRequestRejectUnauthorized(rOptions, false)
-            }
           })
           proxyReq.on('aborted', () => {
             const cost = Date.now() - start

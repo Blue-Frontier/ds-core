@@ -61,6 +61,27 @@ function _loadFromFile (defaultConfig) {
       if (config.request == null) {
         config.request = defaultConfig.request
       }
+      // 历史版本在 TLS 证书出错时会自动写入 rejectUnauthorized:false 并持久化，
+      // 链路上的攻击者用一张自签名证书就能让它长期关闭该校验。这里一律清理并忽略，
+      // 手工兼容配置（config.server.compatible）不受影响。
+      let cleaned = false
+      for (const [key, item] of Object.entries(config.request || {})) {
+        if (item && item.rejectUnauthorized === false) {
+          delete item.rejectUnauthorized
+          if (Object.keys(item).length === 0) {
+            delete config.request[key]
+          }
+          cleaned = true
+        }
+      }
+      if (cleaned) {
+        try {
+          fs.writeFileSync(configPath, jsonApi.stringify(config))
+          log.warn(`自动兼容程序：已从 ${configPath} 清理自动降级的 rejectUnauthorized=false 条目`)
+        } catch (e) {
+          log.error('清理 automaticCompatibleConfig.json 中的 rejectUnauthorized=false 失败:', configPath, ', error:', e)
+        }
+      }
     } catch (e) {
       log.error('解析 automaticCompatibleConfig.json 失败:', configPath, ', error:', e)
       return defaultConfig
@@ -127,23 +148,13 @@ module.exports = {
     let requestCompatibleConfig = manualCompatibleConfig == null ? null : matchUtil.matchHostname(manualCompatibleConfig.request, `${rOptions.hostname}:${rOptions.port}`, 'getRequestCompatibleConfig')
     if (requestCompatibleConfig == null) {
       requestCompatibleConfig = _getRequestConfig(rOptions.hostname, rOptions.port)
+      // 防御：即使自动兼容文件在启动后被改写，也绝不自动放宽证书校验。
+      // 需要显式豁免时使用手动的 config.server.compatible。
+      if (requestCompatibleConfig && requestCompatibleConfig.rejectUnauthorized === false) {
+        const { rejectUnauthorized: _ignored, ...rest } = requestCompatibleConfig
+        requestCompatibleConfig = Object.keys(rest).length > 0 ? rest : null
+      }
     }
     return requestCompatibleConfig
-  },
-
-  setRequestRejectUnauthorized (rOptions, rejectUnauthorized, autoSave = true) {
-    const requestCompatibleConfig = this.getRequestCompatibleConfig(rOptions)
-    if (requestCompatibleConfig) {
-      requestCompatibleConfig.rejectUnauthorized = rejectUnauthorized
-    } else {
-      config.request[`${rOptions.hostname}:${rOptions.port}`] = { rejectUnauthorized }
-    }
-
-    // 配置保存到文件
-    if (autoSave) {
-      _saveConfigToFile()
-    }
-
-    log.info(`【自动兼容程序】${rOptions.hostname}:${rOptions.port}: 设置 request.rejectUnauthorized = ${rejectUnauthorized}`)
   },
 }
