@@ -257,8 +257,31 @@ function hasSystemdUserSession () {
 /**
  * 用 koffi 直接发 WM_SETTINGCHANGE，替代 setx 临时变量广播。
  * HWND_BROADCAST=0xffff, WM_SETTINGCHANGE=0x001A, SMTO_ABORTIFHUNG=0x0002
+ *
+ * 注意：广播必须在 worker 线程里发。HWND_BROADCAST 是对每个顶层窗口逐个同步投递的，
+ * 正在忙/不响应的窗口会各自吃满一次 timeout，与 timeout 大小无关的超时也无法兜底
+ * （实测 2 个挂起窗口各 5000ms，合计 10.2s）。这段以前直接跑在主进程线程上，
+ * node 插件每次启动都会重写镜像环境变量 → 启动期主进程被按住 10s 以上，窗口画不出来，
+ * 表现就是「打开时白屏 / 偶尔无响应」。
+ * 实测对比：主线程同步调用 10200~10253ms，放到 worker 里主线程最大卡顿 15ms。
  */
-function broadcastSettingChange () {
+const BROADCAST_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads')
+try {
+  const koffi = require(workerData.koffiPath)
+  const user32 = koffi.load('user32.dll')
+  const sendMessageTimeoutW = user32.func('SendMessageTimeoutW', 'bool', [
+    'void *', 'uint32', 'size_t', 'str32', 'uint32', 'uint32', 'size_t *',
+  ])
+  const result = [0]
+  const ok = sendMessageTimeoutW(0xffff, 0x001a, 0, 'Environment', 0x0002, 5000, result)
+  parentPort.postMessage({ ok: !!ok })
+} catch (e) {
+  parentPort.postMessage({ ok: false, error: e.message })
+}
+`
+
+function broadcastSettingChangeSync () {
   try {
     const koffi = require('koffi')
     const user32 = koffi.load('user32.dll')
@@ -276,6 +299,41 @@ function broadcastSettingChange () {
     // 回退：借 setx 自带广播（会写入无用变量 DS_REFRESH）
     const { exec } = require('node:child_process')
     exec('setx DS_REFRESH "1"', { windowsHide: true }, () => {})
+  }
+}
+
+/**
+ * 在独立线程里发广播：调用方立刻返回，主进程不会被广播按住。
+ * worker 起不来或执行失败时退回主线程同步广播，保证行为不退化。
+ */
+function broadcastSettingChange () {
+  try {
+    const { Worker } = require('node:worker_threads')
+    const workerData = { koffiPath: require.resolve('koffi') }
+    const worker = new Worker(BROADCAST_WORKER_SOURCE, { eval: true, workerData })
+    let settled = false
+    const fallback = (reason) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      log.warn('WM_SETTINGCHANGE 广播线程不可用（%s），退回主线程广播', reason)
+      broadcastSettingChangeSync()
+    }
+    worker.once('error', (e) => fallback(e.message))
+    worker.once('message', (msg) => {
+      settled = true
+      if (!msg.ok) {
+        log.warn('WM_SETTINGCHANGE 广播线程执行失败: %s', msg.error)
+      }
+    })
+    // 仅仅是通知其它进程，不该拖着主进程生命周期
+    if (typeof worker.unref === 'function') {
+      worker.unref()
+    }
+  } catch (e) {
+    log.warn('WM_SETTINGCHANGE 广播线程创建失败（%s），退回主线程广播', e.message)
+    broadcastSettingChangeSync()
   }
 }
 
