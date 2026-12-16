@@ -281,8 +281,8 @@ importers:
         specifier: ~11.2.7
         version: 11.2.7
       node-forge:
-        specifier: ^1.4.0
-        version: 1.4.0
+        specifier: ^1.4.4
+        version: 1.4.4
       random-int:
         specifier: ^1.0.0
         version: 1.0.0
@@ -2233,8 +2233,8 @@ packages:
   node-addon-api@4.3.0:
     resolution: {integrity: sha512-73sE9+3UaLYYFmDsFZnqCInzPyh3MqIwZO9cw58yIqAZhONrrabrYyYe3TuIqtIiOuTXVhsGau8hcrhhwSsDIQ==}
 
-  node-forge@1.4.0:
-    resolution: {integrity: sha512-LarFH0+6VfriEhqMMcLX2F7SwSXeWwnEAJEsYm5QKWchiVYVvJyV9v7UDvUv+w5HO23ZpQTXDv/GxdDdMyOuoQ==}
+  node-forge@1.4.4:
+    resolution: {integrity: sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg==}
     engines: {node: '>= 6.13.0'}
 
   node-powershell@4.0.0:
@@ -5042,7 +5042,7 @@ snapshots:
   node-addon-api@4.3.0:
     optional: true
 
-  node-forge@1.4.0: {}
+  node-forge@1.4.4: {}
 
   node-powershell@4.0.0:
     dependencies:
