@@ -25,9 +25,18 @@ describe('upstream trusted CA list', () => {
     assert.strictEqual(new Set(cas).size, cas.length, 'CA 列表不应有重复')
   })
 
-  it('缺省 ca 时补上合并列表', () => {
+  it('支持时装入进程默认 CA，不把大列表塞进每个连接选项', function () {
+    if (typeof tls.setDefaultCACertificates !== 'function') {
+      return this.skip()
+    }
     const options = { servername: 'example.com' }
-    assert.strictEqual(ensureTrustedCAs(options).ca, getTrustedCAs())
+    ensureTrustedCAs(options)
+    assert.strictEqual(options.ca, undefined)
+    const defaultCAs = tls.getCACertificates('default')
+    assert.ok(defaultCAs.length > 0)
+    if (typeof tls.getCACertificates('bundled') === 'function') {
+      assert.ok(defaultCAs.length >= tls.getCACertificates('bundled').length)
+    }
   })
 
   it('显式 ca 原样保留，不被系统列表覆盖', () => {
